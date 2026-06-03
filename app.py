@@ -2,7 +2,9 @@ import logging
 import os
 import threading
 import time
+import subprocess
 import cv2
+import psutil
 from flask import Flask, jsonify, render_template, Response
 
 from tracker import PersonTracker
@@ -14,7 +16,7 @@ app = Flask(__name__)
 
 RTSP_URL = os.environ.get(
     "RTSP_URL",
-    "rtsp://admin:L26DDDDF@10.40.90.225:554/cam/realmonitor?channel=1&subtype=1",
+    "rtsp://admin:L26DDDDF@10.40.91.14:554/cam/realmonitor?channel=1&subtype=1",
 )
 
 latest_frame: bytes | None = None
@@ -26,13 +28,32 @@ lock = threading.Lock()
 
 tracker_app: PersonTracker | None = None
 
+_proc = psutil.Process()
+_proc.cpu_percent()
+
+
+def _get_gpu_percent() -> float:
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=5
+        )
+        vals = [float(v.strip()) for v in out.stdout.strip().split('\n') if v.strip()]
+        return vals[0] if vals else 0.0
+    except Exception:
+        return 0.0
+
+
+def _get_cpu_percent() -> float:
+    return _proc.cpu_percent(interval=0) / psutil.cpu_count()
+
 
 def _zmq_listener():
     import zmq
 
     context = zmq.Context()
     pull = context.socket(zmq.PULL)
-    pull.connect("tcp://10.40.91.141:5557")
+    pull.connect("tcp://10.40.90.214:5557")
 
     while True:
         try:
@@ -130,6 +151,8 @@ def status():
             total_tracked=total_tracked,
             linked_in_frame=linked_in_frame,
             linked_in_frame_names=linked_in_frame_names,
+            cpu_percent=_get_cpu_percent(),
+            gpu_percent=_get_gpu_percent(),
         )
 
 
@@ -138,4 +161,5 @@ if __name__ == "__main__":
 
     threading.Thread(target=_track_worker, daemon=True).start()
 
-    app.run(host="0.0.0.0", port=5150, threaded=True, debug=False)
+    app.run(host="10.40.90.221", port=5150, threaded=True, debug=False)
+###
