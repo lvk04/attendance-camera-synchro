@@ -8,6 +8,7 @@ import psutil
 from flask import Flask, jsonify, render_template, Response
 
 from tracker import PersonTracker
+import zeroconf_utils
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -48,14 +49,31 @@ def _get_cpu_percent() -> float:
     return _proc.cpu_percent(interval=0) / psutil.cpu_count()
 
 
+def _resolve_zmq_endpoint():
+    info = zeroconf_utils.discover_service("_gateway-zmq._tcp", timeout=1.0)
+    if info:
+        _, ip, port = zeroconf_utils.resolve_service(info)
+        return f"tcp://{ip}:{port}"
+    return os.environ.get("ZMQ_ENDPOINT") or None
+
 def _zmq_listener():
     import zmq
 
     context = zmq.Context()
     pull = context.socket(zmq.PULL)
-    pull.connect("tcp://10.40.90.214:5557")
+    current_endpoint = None
 
     while True:
+        if current_endpoint is None:
+            endpoint = _resolve_zmq_endpoint()
+            if endpoint:
+                pull.connect(endpoint)
+                current_endpoint = endpoint
+                logger.info("[ZMQ] Connected to gateway at %s", endpoint)
+            else:
+                time.sleep(2)
+                continue
+
         try:
             msg = pull.recv_json()
             if msg["action"] == "track":
@@ -77,6 +95,10 @@ def _zmq_listener():
                         )
                     else:
                         logger.info("[FLASK] Target skipped (already pending): %s", name)
+        except zmq.ZMQError as e:
+            logger.warning("[ZMQ] Connection lost: %s — reconnecting...", e)
+            current_endpoint = None
+            time.sleep(1)
         except Exception as e:
             logger.error("[FLASK] ZMQ error: %s", e)
 
@@ -157,9 +179,14 @@ def status():
 
 
 if __name__ == "__main__":
+    _zc_camera = zeroconf_utils.advertise_service(
+        "_camera-http._tcp", "CameraHTTP", 5150
+    )
+    logger.info("Zeroconf: advertising _camera-http._tcp (port 5150)")
+
     threading.Thread(target=_zmq_listener, daemon=True).start()
 
     threading.Thread(target=_track_worker, daemon=True).start()
 
-    app.run(host="10.40.90.221", port=5150, threaded=True, debug=False)
+    app.run(host="0.0.0.0", port=5150, threaded=True, debug=False)
 ###

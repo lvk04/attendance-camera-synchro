@@ -3,17 +3,37 @@
 import cv2
 import zmq
 import threading
+import os
+import time
 
 from tracker import PersonTracker
+import zeroconf_utils
 
 
 _context = zmq.Context()
 _pull = _context.socket(zmq.PULL)
-_pull.connect("tcp://127.0.0.1:5557")
+
+def _resolve_zmq_endpoint():
+    info = zeroconf_utils.discover_service("_gateway-zmq._tcp", timeout=1.0)
+    if info:
+        _, ip, port = zeroconf_utils.resolve_service(info)
+        return f"tcp://{ip}:{port}"
+    return os.environ.get("ZMQ_ENDPOINT", "tcp://127.0.0.1:5557")
 
 
 def _zmq_listener(tracker):
+    current_endpoint = None
     while True:
+        if current_endpoint is None:
+            endpoint = _resolve_zmq_endpoint()
+            if endpoint:
+                _pull.connect(endpoint)
+                current_endpoint = endpoint
+                print(f"[TRACK] Connected to ZMQ at {endpoint}")
+            else:
+                time.sleep(2)
+                continue
+
         try:
             msg = _pull.recv_json()
             if msg["action"] == "track":
@@ -23,6 +43,10 @@ def _zmq_listener(tracker):
                     print(f"[TRACK] Target added: {name} — queue size: {len(tracker.pending_targets)}")
                 else:
                     print(f"[TRACK] Target skipped (already pending): {name}")
+        except zmq.ZMQError as e:
+            print(f"[TRACK] ZMQ connection lost: {e} — reconnecting...")
+            current_endpoint = None
+            time.sleep(1)
         except Exception as e:
             print(f"[TRACK] ZMQ error: {e}")
 
