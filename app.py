@@ -50,11 +50,11 @@ def _get_cpu_percent() -> float:
 
 
 def _resolve_zmq_endpoint():
-    info = zeroconf_utils.discover_service("_gateway-zmq._tcp", timeout=1.0)
+    info = zeroconf_utils.discover_service("_gateway-zmq._tcp", timeout=2.0)
     if info:
         _, ip, port = zeroconf_utils.resolve_service(info)
         return f"tcp://{ip}:{port}"
-    return os.environ.get("ZMQ_ENDPOINT") or None
+    return os.environ.get("ZMQ_ENDPOINT", "tcp://10.40.90.214:5557")
 
 def _zmq_listener():
     import zmq
@@ -188,5 +188,5 @@ if __name__ == "__main__":
 
     threading.Thread(target=_track_worker, daemon=True).start()
 
-    app.run(host="0.0.0.0", port=5150, threaded=True, debug=False)
+    app.run(host="10.40.90.214", port=5150, threaded=True, debug=False)
 ###
