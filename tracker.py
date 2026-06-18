@@ -24,6 +24,7 @@ class PersonTracker:
         reid_top_k=3,
         track_ttl=30,
         ema_alpha=0.1,
+        unnamed_emb_ttl=900,
     ):
         self.model = YOLO(model_path, task="detect")
         self.tracker_config = tracker_config
@@ -62,6 +63,8 @@ class PersonTracker:
         self.track_last_seen: dict[int, int] = {}     # track_id -> frame index
         self.track_last_position: dict[int, tuple[int, int]] = {}  # track_id -> last known (x, y)
         self.TRACK_TTL = track_ttl
+        self.UNNAMED_EMBEDDING_TTL = unnamed_emb_ttl
+        self.global_id_last_frame: dict[int, int] = {}
 
         # Door polygon — if a tracked person's last known position is inside this
         # area when they go stale, the linked identity is removed (exited via door).
@@ -149,6 +152,29 @@ class PersonTracker:
                                 name, gid, pos)
             self.track_history.pop(t_id, None)
             self.track_last_seen.pop(t_id, None)
+
+        self._evict_unnamed_embeddings()
+
+    def _evict_unnamed_embeddings(self):
+        """Remove embeddings for unnamed global_ids unseen for UNNAMED_EMBEDDING_TTL frames."""
+        stale = [
+            gid
+            for gid, last_frame in self.global_id_last_frame.items()
+            if gid not in self._linked_targets
+            and self.frame_idx - last_frame > self.UNNAMED_EMBEDDING_TTL
+        ]
+        for gid in stale:
+            self.embeddings.pop(gid, None)
+            self.index.remove_ids(np.array([gid]))
+            self.global_id_last_frame.pop(gid, None)
+            dead_tracks = [t for t, g in self.trackid_to_global.items() if g == gid]
+            for t in dead_tracks:
+                self.trackid_to_global.pop(t, None)
+                self.track_history.pop(t, None)
+                self.track_last_seen.pop(t, None)
+                self.track_last_position.pop(t, None)
+            logger.info("UNNAMED EMBEDDING EVICTED: global_id=%d (unseen > UNNAMED_EMBEDDING_TTL frames)",
+                        gid)
 
     def _update_faiss_embedding(self, global_id: int, new_emb: np.ndarray):
         """EMA-update the stored embedding and replace the FAISS vector in-place."""
@@ -249,6 +275,7 @@ class PersonTracker:
                         if emb is not None:
                             emb /= np.linalg.norm(emb) + 1e-6
                             self._update_faiss_embedding(global_id, emb)
+                            self.global_id_last_frame[global_id] = self.frame_idx
                     else:
                         # Check occlusion with the configurable threshold (FIX 5)
                         is_occluded = any(
@@ -269,7 +296,9 @@ class PersonTracker:
                                     best_gid, was_matched = self._match_or_register(emb)
                                     if was_matched:
                                         self._update_faiss_embedding(best_gid, emb)
+                                        self.global_id_last_frame[best_gid] = self.frame_idx
                                     self.trackid_to_global[track_id] = best_gid
+                                    self.global_id_last_frame[best_gid] = self.frame_idx
                                     global_id = best_gid
 
                     # FIX 3: highest-confidence box wins per global_id

@@ -17,7 +17,7 @@ app = Flask(__name__)
 
 RTSP_URL = os.environ.get(
     "RTSP_URL",
-    "rtsp://admin:L26DDDDF@10.40.91.14:554/cam/realmonitor?channel=1&subtype=1",
+    "rtsp://admin:L26DDDDF@10.40.90.235:554/cam/realmonitor?channel=1&subtype=1",
 )
 
 latest_frame: bytes | None = None
@@ -62,7 +62,8 @@ def _zmq_listener():
     context = zmq.Context()
     pull = context.socket(zmq.PULL)
     current_endpoint = None
-
+    
+    #check connection to zmq endpoint and reconnect if lost
     while True:
         if current_endpoint is None:
             endpoint = _resolve_zmq_endpoint()
@@ -74,6 +75,7 @@ def _zmq_listener():
                 time.sleep(2)
                 continue
 
+        #
         try:
             msg = pull.recv_json()
             if msg["action"] == "track":
@@ -188,5 +190,13 @@ if __name__ == "__main__":
 
     threading.Thread(target=_track_worker, daemon=True).start()
 
-    app.run(host="10.40.90.214", port=5150, threaded=True, debug=False)
-###
+    app.run(host="0.0.0.0", port=5150, threaded=True, debug=False)
+#Note
+#Các tính năng cần implement và fix:
+#Thay đổi pipeline gán tên: chuyển thành kết hợp giữa instant và cách cũ: tên đến -> gán liền, nếu không có thì chờ một lát
+#Thêm các embedding slot, mỗi name sẽ có 3 embedding, embedding mới sẽ được thêm vào slot trống mỗi khi người dùng quét mặt hoặc có sự thay đổi đặc trung lớn (mặc áo khoác,..)?
+#Implement dotenv
+#Auto chọn ip cho các flask app.
+#Mô hình nhận diện mặt bị ảnh hưởng bởi ánh sáng
+#Chỉnh lại để strict hơn trong nhận diện mặt.
+
