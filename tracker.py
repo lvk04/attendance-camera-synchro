@@ -1,4 +1,5 @@
 import logging
+import time
 import cv2
 
 # Import torch FIRST so its DLL definitions take priority in memory
@@ -25,6 +26,7 @@ class PersonTracker:
         track_ttl=30,
         ema_alpha=0.1,
         unnamed_emb_ttl=900,
+        max_slots=100,
     ):
         self.model = YOLO(model_path, task="detect")
         self.tracker_config = tracker_config
@@ -78,6 +80,15 @@ class PersonTracker:
         # _linked_targets: global_id -> name mapping for people who have entered ROI
         self.pending_targets: list[str] = []
         self._linked_targets: dict[int, str] = {}
+        self._name_to_global_id: dict[str, int] = {}
+        self.pending_capture: dict[str, int] = {}
+        self.last_slot_capture_time: dict[str, float] = {}
+        self.SLOT_CAPTURE_INTERVAL = 5.0
+        self.roi_entry_frames: dict[int, int] = {}
+        self.ROI_ENTRY_STABILITY = 3
+        self.next_slot_id = -1
+        self.slot_faiss_id_to_name: dict[int, str] = {}
+        self.MAX_SLOTS = max_slots
 
         self.frame_idx = 0
 
@@ -148,6 +159,7 @@ class PersonTracker:
             if gid is not None and pos is not None and self._in_door_area(pos):
                 name = self._linked_targets.pop(gid, None)
                 if name is not None:
+                    self._name_to_global_id.pop(name, None)
                     logger.info("TRACK REMOVED via door: '%s' (global_id=%d) at %s",
                                 name, gid, pos)
             self.track_history.pop(t_id, None)
@@ -175,6 +187,28 @@ class PersonTracker:
                 self.track_last_position.pop(t, None)
             logger.info("UNNAMED EMBEDDING EVICTED: global_id=%d (unseen > UNNAMED_EMBEDDING_TTL frames)",
                         gid)
+
+    def _capture_slot_embedding(self, name: str, emb: np.ndarray) -> bool:
+        now = time.time()
+        last = self.last_slot_capture_time.get(name, 0.0)
+        if now - last < self.SLOT_CAPTURE_INTERVAL:
+            logger.debug("SLOT CAPTURE DELAYED: '%s' — %.1fs < %.1fs interval",
+                         name, now - last, self.SLOT_CAPTURE_INTERVAL)
+            return False
+
+        slot_id = self.next_slot_id
+        self.next_slot_id -= 1
+        self.slot_faiss_id_to_name[slot_id] = name
+        self.index.add_with_ids(emb.reshape(1, -1), np.array([slot_id]))
+        self.last_slot_capture_time[name] = now
+        logger.info("SLOT CAPTURED: '%s' → slot_id=%d", name, slot_id)
+        return True
+
+        while len(self.slot_faiss_id_to_name) > self.MAX_SLOTS:
+            oldest_id = max(self.slot_faiss_id_to_name.keys())
+            old_name = self.slot_faiss_id_to_name.pop(oldest_id)
+            self.index.remove_ids(np.array([oldest_id]))
+            logger.info("SLOT EVICTED: slot_id=%d for '%s'", oldest_id, old_name)
 
     def _update_faiss_embedding(self, global_id: int, new_emb: np.ndarray):
         """EMA-update the stored embedding and replace the FAISS vector in-place."""
@@ -211,6 +245,17 @@ class PersonTracker:
                 candidates,
                 key=lambda g: (len(candidates[g]), sum(candidates[g]) / len(candidates[g])),
             )
+            if best_gid < 0:
+                name = self.slot_faiss_id_to_name.get(best_gid)
+                if name is not None:
+                    existing_gid = self._name_to_global_id.get(name)
+                    if existing_gid is not None:
+                        return existing_gid, True
+                    new_gid = self.next_global_id
+                    self.next_global_id += 1
+                    self.embeddings[new_gid] = emb.copy()
+                    self.index.add_with_ids(emb.reshape(1, -1), np.array([new_gid]))
+                    return new_gid, True
             return best_gid, True
 
         gid = self.next_global_id
@@ -309,22 +354,38 @@ class PersonTracker:
                         assigned_in_frame[global_id] = score
 
                         base_point = (int((x1 + x2) / 2), int(y2))
+                        center = (int((x1 + x2) / 2), int((y1 + y2) / 2))
 
                         # ═══════ ROI LINKING ═══════
-                        if (self.pending_targets
-                                and self._in_roi(base_point)
-                                and global_id not in self._linked_targets):
-                            name = self.pending_targets[0]
-                            # Unlink old global_id if name was already linked
-                            old_gid = next((g for g, n in self._linked_targets.items() if n == name), None)
-                            if old_gid is not None:
-                                del self._linked_targets[old_gid]
-                            self.pending_targets.pop(0)
-                            self._linked_targets[global_id] = name
-                            logger.info("TRACK LINKED: '%s' → global_id=%d at ROI zone",
-                                        name, global_id)
+                        if global_id not in self._linked_targets:
+                            if self._in_roi(center):
+                                self.roi_entry_frames[global_id] = self.roi_entry_frames.get(global_id, 0) + 1
+                            else:
+                                self.roi_entry_frames[global_id] = 0
+
+                            if (self.pending_targets
+                                    and self.roi_entry_frames.get(global_id, 0) >= self.ROI_ENTRY_STABILITY):
+                                name = self.pending_targets[0]
+                                old_gid = self._name_to_global_id.pop(name, None)
+                                if old_gid is not None:
+                                    del self._linked_targets[old_gid]
+                                self.pending_targets.pop(0)
+                                self._linked_targets[global_id] = name
+                                self._name_to_global_id[name] = global_id
+                                self.roi_entry_frames[global_id] = 0
+                                logger.info("TRACK LINKED: '%s' → global_id=%d at ROI zone (stable)",
+                                            name, global_id)
+                                if emb is not None:
+                                    self._capture_slot_embedding(name, emb)
                         # ═══════════════════════════
-                        
+
+                        # Consume pending captures for already-linked targets
+                        if emb is not None and global_id in self._linked_targets:
+                            linked_name = self._linked_targets[global_id]
+                            count = self.pending_capture.get(linked_name, 0)
+                            if count > 0 and self._capture_slot_embedding(linked_name, emb):
+                                self.pending_capture[linked_name] = count - 1
+
                         # Determine the display name (Use linked name if it exists, otherwise fallback to ID)
                         if global_id in self._linked_targets:
                             display_name = self._linked_targets[global_id]

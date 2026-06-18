@@ -25,6 +25,7 @@ latest_dets: list[dict] = []
 frame_idx: int = 0
 linked_targets: dict[int, str] = {}
 pending_targets: list[str] = []
+pending_capture: dict[str, int] = {}
 lock = threading.Lock()
 
 tracker_app: PersonTracker | None = None
@@ -81,22 +82,28 @@ def _zmq_listener():
             if msg["action"] == "track":
                 name = msg["name"]
                 with lock:
-                    if tracker_app is not None and name not in tracker_app.pending_targets:
-                        tracker_app.pending_targets.append(name)
-                        logger.info(
-                            "[FLASK] Target added via ZMQ: %s — queue size: %d",
-                            name,
-                            len(tracker_app.pending_targets),
-                        )
-                    elif tracker_app is None and name not in pending_targets:
-                        pending_targets.append(name)
-                        logger.info(
-                            "[FLASK] Target buffered (tracker loading): %s — queue size: %d",
-                            name,
-                            len(pending_targets),
-                        )
+                    if tracker_app is not None:
+                        if name not in tracker_app.pending_targets:
+                            if name in tracker_app._name_to_global_id:
+                                tracker_app.pending_capture[name] = tracker_app.pending_capture.get(name, 0) + 1
+                                logger.info("[FLASK] Target already linked, capture queued: %s", name)
+                            else:
+                                tracker_app.pending_targets.append(name)
+                                logger.info("[FLASK] Target added via ZMQ: %s — queue size: %d",
+                                            name, len(tracker_app.pending_targets))
+                        else:
+                            tracker_app.pending_capture[name] = tracker_app.pending_capture.get(name, 0) + 1
+                            logger.info("[FLASK] Target already pending, capture queued: %s", name)
                     else:
-                        logger.info("[FLASK] Target skipped (already pending): %s", name)
+                        if name not in pending_targets:
+                            pending_targets.append(name)
+                            logger.info("[FLASK] Target buffered (tracker loading): %s — queue size: %d",
+                                        name, len(pending_targets))
+                        else:
+                            pending_capture[name] = pending_capture.get(name, 0) + 1
+                            logger.info("[FLASK] Target buffered (already pending, capture queued): %s", name)
+
+                print(f"[TRACK SIGNAL] name={name}  capture_count={tracker_app.pending_capture.get(name, 0) if tracker_app is not None else pending_capture.get(name, 0)}")
         except zmq.ZMQError as e:
             logger.warning("[ZMQ] Connection lost: %s — reconnecting...", e)
             current_endpoint = None
@@ -117,7 +124,10 @@ def _track_worker():
         for name in pending_targets:
             if name not in tracker_app.pending_targets:
                 tracker_app.pending_targets.append(name)
+        for name, count in pending_capture.items():
+            tracker_app.pending_capture[name] = tracker_app.pending_capture.get(name, 0) + count
         pending_targets.clear()
+        pending_capture.clear()
 
     linked_targets = tracker_app._linked_targets
     pending_targets = tracker_app.pending_targets
@@ -168,6 +178,22 @@ def status():
         frame_gids = [d["global_id"] for d in latest_dets]
         linked_in_frame = sum(1 for gid in frame_gids if gid in linked_targets)
         linked_in_frame_names = [d["name"] for d in latest_dets if d["global_id"] in linked_targets]
+
+        known_list = []
+        known_names_seen = set()
+        for gid, name in linked_targets.items():
+            slot_count = 0
+            if tracker_app is not None:
+                slot_count = sum(1 for sid, n in tracker_app.slot_faiss_id_to_name.items() if n == name)
+            known_list.append({"name": name, "global_id": gid, "slot_count": slot_count})
+            known_names_seen.add(name)
+
+        unknown_list = []
+        if tracker_app is not None:
+            for gid in tracker_app.embeddings:
+                if gid not in linked_targets:
+                    unknown_list.append(gid)
+
         return jsonify(
             linked_targets={str(gid): name for gid, name in linked_targets.items()},
             pending_targets=pending_targets,
@@ -175,10 +201,32 @@ def status():
             total_tracked=total_tracked,
             linked_in_frame=linked_in_frame,
             linked_in_frame_names=linked_in_frame_names,
+            embedding_known=known_list,
+            embedding_unknown=unknown_list,
             cpu_percent=_get_cpu_percent(),
             gpu_percent=_get_gpu_percent(),
         )
 
+@app.route("/embeddings")
+def embeddings_status():
+    if tracker_app is None:
+        return jsonify({"error": "tracker not ready"})
+    return jsonify({
+        "index_ntotal": tracker_app.index.ntotal,
+        "global_embeddings": {
+            str(gid): {
+                "linked_name": tracker_app._linked_targets.get(gid),
+                "vector_preview": emb.tolist()[:8],
+            }
+            for gid, emb in tracker_app.embeddings.items()
+        },
+        "slot_embeddings": {
+            str(sid): name
+            for sid, name in tracker_app.slot_faiss_id_to_name.items()
+        },
+        "linked_targets": {str(gid): name for gid, name in tracker_app._linked_targets.items()},
+        "pending_targets": tracker_app.pending_targets,
+    })
 
 if __name__ == "__main__":
     _zc_camera = zeroconf_utils.advertise_service(
@@ -190,11 +238,11 @@ if __name__ == "__main__":
 
     threading.Thread(target=_track_worker, daemon=True).start()
 
-    app.run(host="0.0.0.0", port=5150, threaded=True, debug=False)
+    app.run(host="10.40.91.188", port=5150, threaded=True, debug=False)
 #Note
 #Các tính năng cần implement và fix:
 #OK: Thay đổi pipeline gán tên: chuyển thành kết hợp giữa instant và cách cũ: tên đến -> gán liền, nếu không có thì chờ một lát
-#Thêm các embedding slot, mỗi name sẽ có 3 embedding, embedding mới sẽ được thêm vào slot trống mỗi khi người dùng quét mặt hoặc có sự thay đổi đặc trung lớn (mặc áo khoác,..)?
+#OK: Thêm các embedding slot, mỗi name sẽ có 3 embedding, embedding mới sẽ được thêm vào slot trống mỗi khi người dùng quét mặt hoặc có sự thay đổi đặc trung lớn (mặc áo khoác,..)?
 #Implement dotenv
 #Auto chọn ip cho các flask app.
 #Mô hình nhận diện mặt bị ảnh hưởng bởi ánh sáng
