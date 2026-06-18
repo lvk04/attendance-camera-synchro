@@ -193,7 +193,7 @@ if __name__ == "__main__":
     app.run(host="0.0.0.0", port=5150, threaded=True, debug=False)
 #Note
 #Các tính năng cần implement và fix:
-#Thay đổi pipeline gán tên: chuyển thành kết hợp giữa instant và cách cũ: tên đến -> gán liền, nếu không có thì chờ một lát
+#OK: Thay đổi pipeline gán tên: chuyển thành kết hợp giữa instant và cách cũ: tên đến -> gán liền, nếu không có thì chờ một lát
 #Thêm các embedding slot, mỗi name sẽ có 3 embedding, embedding mới sẽ được thêm vào slot trống mỗi khi người dùng quét mặt hoặc có sự thay đổi đặc trung lớn (mặc áo khoác,..)?
 #Implement dotenv
 #Auto chọn ip cho các flask app.
