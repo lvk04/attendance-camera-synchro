@@ -238,7 +238,7 @@ if __name__ == "__main__":
 
     threading.Thread(target=_track_worker, daemon=True).start()
 
-    app.run(host="10.40.91.188", port=5150, threaded=True, debug=False)
+    app.run(host="0.0.0.0", port=5150, threaded=True, debug=False)
 #Note
 #Các tính năng cần implement và fix:
 #OK: Thay đổi pipeline gán tên: chuyển thành kết hợp giữa instant và cách cũ: tên đến -> gán liền, nếu không có thì chờ một lát

@@ -13,3 +13,5 @@ move.py
 map.py
 estimate.py
 test.py
+.env
+/tracker_bytetrack/
