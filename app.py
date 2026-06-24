@@ -5,9 +5,13 @@ import time
 import subprocess
 import cv2
 import psutil
+import numpy as np
+from collections import deque
 from flask import Flask, jsonify, render_template, Response
+from ultralytics import YOLO
 
-from tracker import PersonTracker
+from gallery import ReIDGallery
+from tracker import CameraTracker
 import zeroconf_utils
 
 logging.basicConfig(level=logging.INFO)
@@ -15,20 +19,12 @@ logger = logging.getLogger(__name__)
 
 app = Flask(__name__)
 
-RTSP_URL = os.environ.get(
-    "RTSP_URL",
-    "rtsp://admin:L26DDDDF@10.40.90.235:554/cam/realmonitor?channel=1&subtype=1",
-)
-
-latest_frame: bytes | None = None
+gallery: ReIDGallery | None = None
+cameras: dict[str, CameraTracker] = {}
+camera_buffers: dict[str, deque] = {}
 latest_dets: list[dict] = []
-frame_idx: int = 0
-linked_targets: dict[int, str] = {}
-pending_targets: list[str] = []
-pending_capture: dict[str, int] = {}
+latest_frame_idx: int = 0
 lock = threading.Lock()
-
-tracker_app: PersonTracker | None = None
 
 _proc = psutil.Process()
 _proc.cpu_percent()
@@ -57,14 +53,20 @@ def _resolve_zmq_endpoint():
         return f"tcp://{ip}:{port}"
     return os.environ.get("ZMQ_ENDPOINT", "tcp://10.40.90.214:5557")
 
+
 def _zmq_listener():
     import zmq
+
+    global gallery
 
     context = zmq.Context()
     pull = context.socket(zmq.PULL)
     current_endpoint = None
-    
-    #check connection to zmq endpoint and reconnect if lost
+
+    # Wait until gallery is created
+    while gallery is None:
+        time.sleep(0.5)
+
     while True:
         if current_endpoint is None:
             endpoint = _resolve_zmq_endpoint()
@@ -76,34 +78,11 @@ def _zmq_listener():
                 time.sleep(2)
                 continue
 
-        #
         try:
             msg = pull.recv_json()
             if msg["action"] == "track":
-                name = msg["name"]
-                with lock:
-                    if tracker_app is not None:
-                        if name not in tracker_app.pending_targets:
-                            if name in tracker_app._name_to_global_id:
-                                tracker_app.pending_capture[name] = tracker_app.pending_capture.get(name, 0) + 1
-                                logger.info("[FLASK] Target already linked, capture queued: %s", name)
-                            else:
-                                tracker_app.pending_targets.append(name)
-                                logger.info("[FLASK] Target added via ZMQ: %s — queue size: %d",
-                                            name, len(tracker_app.pending_targets))
-                        else:
-                            tracker_app.pending_capture[name] = tracker_app.pending_capture.get(name, 0) + 1
-                            logger.info("[FLASK] Target already pending, capture queued: %s", name)
-                    else:
-                        if name not in pending_targets:
-                            pending_targets.append(name)
-                            logger.info("[FLASK] Target buffered (tracker loading): %s — queue size: %d",
-                                        name, len(pending_targets))
-                        else:
-                            pending_capture[name] = pending_capture.get(name, 0) + 1
-                            logger.info("[FLASK] Target buffered (already pending, capture queued): %s", name)
-
-                print(f"[TRACK SIGNAL] name={name}  capture_count={tracker_app.pending_capture.get(name, 0) if tracker_app is not None else pending_capture.get(name, 0)}")
+                gallery.add_pending_target(msg["name"])
+                print(f"[TRACK SIGNAL] name={msg['name']} — queue_size={len(gallery.get_pending_targets_snapshot())}")
         except zmq.ZMQError as e:
             logger.warning("[ZMQ] Connection lost: %s — reconnecting...", e)
             current_endpoint = None
@@ -113,41 +92,72 @@ def _zmq_listener():
 
 
 def _track_worker():
-    global latest_frame, latest_dets, frame_idx, linked_targets, pending_targets, tracker_app
+    global gallery, latest_dets, latest_frame_idx
 
-    tracker_app = PersonTracker(
-        model_path="yolo11s.pt",
-        reid_weights="osnet_x1_0_msmt17.pth",
-    )
+    gallery = ReIDGallery(reid_weights="osnet_x1_0_msmt17.pth")
 
-    with lock:
-        for name in pending_targets:
-            if name not in tracker_app.pending_targets:
-                tracker_app.pending_targets.append(name)
-        for name, count in pending_capture.items():
-            tracker_app.pending_capture[name] = tracker_app.pending_capture.get(name, 0) + count
-        pending_targets.clear()
-        pending_capture.clear()
-
-    linked_targets = tracker_app._linked_targets
-    pending_targets = tracker_app.pending_targets
-
-    for frame, detections in tracker_app.track(RTSP_URL):
-        ret, jpeg = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
-        if not ret:
-            continue
-
-        with lock:
-            latest_frame = jpeg.tobytes()
-            latest_dets = detections
-            frame_idx = tracker_app.frame_idx
-            linked_targets = tracker_app._linked_targets
+    # ── Camera configs (add more entries for multi-camera) ──
+    camera_configs = [
+        {
+            "cam_id": "cam1",
+            "source_url": os.environ.get(
+                "RTSP_URL",
+                "rtsp://admin:L26DDDDF@10.40.90.235:554/cam/realmonitor?channel=1&subtype=1",
+            ),
+            "roi": (400, 50, 560, 350),
+            "door_poly": np.array([(430, 0), (530, 0), (510, 230), (430, 160)], dtype=np.int32),
+        },
+        {
+            "cam_id": "cam2",
+            "source_url": os.environ.get(
+                "RTSP_URL2",
+                "",
+            ),
+            "roi": (200, 30, 600, 400),
+            "door_poly": np.array([(0, 0), (100, 0), (80, 200), (0, 150)], dtype=np.int32),
+        },
+    ]
 
 
-def _generate_frames():
+    for cfg in camera_configs:
+        yolo = YOLO("yolo11s.pt", task="detect")
+        cam = CameraTracker(
+            cam_id=cfg["cam_id"],
+            source_url=cfg["source_url"],
+            gallery=gallery,
+            yolo_model=yolo,
+            roi=cfg["roi"],
+            door_poly=cfg["door_poly"],
+        )
+        cameras[cfg["cam_id"]] = cam
+        camera_buffers[cfg["cam_id"]] = deque(maxlen=1)
+        logger.info("Camera '%s' configured: %s", cfg["cam_id"], cfg["source_url"])
+
+    def _run_camera(cam: CameraTracker):
+        for frame, detections in cam.track_loop():
+            ret, jpeg = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+            if not ret:
+                continue
+            with lock:
+                camera_buffers[cam.cam_id].append(jpeg.tobytes())
+                if cam.cam_id == "cam1":
+                    latest_dets = detections
+                    latest_frame_idx = cam.frame_idx
+
+    for cam_id, cam in cameras.items():
+        if cam_id != "cam1":
+            t = threading.Thread(target=_run_camera, args=(cam,), daemon=True)
+            t.start()
+            logger.info("Camera '%s' started in background thread", cam_id)
+
+    # Keep cam1 in this thread (blocking)
+    _run_camera(cameras["cam1"])
+
+
+def _generate_frames(cam_id: str = "cam1"):
     while True:
-        with lock:
-            frame_bytes = latest_frame
+        buf = camera_buffers.get(cam_id)
+        frame_bytes = buf[-1] if buf else None
 
         if frame_bytes is not None:
             yield (
@@ -164,9 +174,10 @@ def index():
 
 
 @app.route("/video_feed")
-def video_feed():
+@app.route("/video_feed/<cam_id>")
+def video_feed(cam_id="cam1"):
     return Response(
-        _generate_frames(),
+        _generate_frames(cam_id),
         mimetype="multipart/x-mixed-replace; boundary=frame",
     )
 
@@ -174,59 +185,57 @@ def video_feed():
 @app.route("/status")
 def status():
     with lock:
-        total_tracked = len(tracker_app.trackid_to_global) if tracker_app is not None else 0
         frame_gids = [d["global_id"] for d in latest_dets]
-        linked_in_frame = sum(1 for gid in frame_gids if gid in linked_targets)
-        linked_in_frame_names = [d["name"] for d in latest_dets if d["global_id"] in linked_targets]
+
+        linked_snapshot = gallery.get_linked_targets_snapshot() if gallery else {}
+        pending_list = gallery.get_pending_targets_snapshot() if gallery else []
+
+        linked_in_frame = sum(1 for gid in frame_gids if gid in linked_snapshot)
+        linked_in_frame_names = [d["name"] for d in latest_dets if d["global_id"] in linked_snapshot]
 
         known_list = []
-        known_names_seen = set()
-        for gid, name in linked_targets.items():
+        for gid, name in linked_snapshot.items():
             slot_count = 0
-            if tracker_app is not None:
-                slot_count = sum(1 for sid, n in tracker_app.slot_faiss_id_to_name.items() if n == name)
+            if gallery is not None:
+                gid_neg = next((sid for sid, n in gallery.slot_faiss_id_to_name.items() if n == name), None)
+                if gid_neg is not None:
+                    slot_count = 1
             known_list.append({"name": name, "global_id": gid, "slot_count": slot_count})
-            known_names_seen.add(name)
 
         unknown_list = []
-        if tracker_app is not None:
-            for gid in tracker_app.embeddings:
-                if gid not in linked_targets:
-                    unknown_list.append(gid)
+        if gallery is not None:
+            emb_count = gallery.get_embedding_count()
+            total_tracked = sum(len(cam.trackid_to_global) for cam in cameras.values())
+        else:
+            emb_count = 0
+            total_tracked = 0
 
         return jsonify(
-            linked_targets={str(gid): name for gid, name in linked_targets.items()},
-            pending_targets=pending_targets,
+            linked_targets={str(gid): name for gid, name in linked_snapshot.items()},
+            pending_targets=pending_list,
             detection_count=len(latest_dets),
             total_tracked=total_tracked,
             linked_in_frame=linked_in_frame,
             linked_in_frame_names=linked_in_frame_names,
             embedding_known=known_list,
-            embedding_unknown=unknown_list,
+            embedding_unknown=[gid for gid in range(emb_count) if gid not in linked_snapshot],
             cpu_percent=_get_cpu_percent(),
             gpu_percent=_get_gpu_percent(),
         )
 
+
 @app.route("/embeddings")
 def embeddings_status():
-    if tracker_app is None:
-        return jsonify({"error": "tracker not ready"})
+    if gallery is None:
+        return jsonify({"error": "gallery not ready"})
+
+    linked = gallery.get_linked_targets_snapshot()
     return jsonify({
-        "index_ntotal": tracker_app.index.ntotal,
-        "global_embeddings": {
-            str(gid): {
-                "linked_name": tracker_app._linked_targets.get(gid),
-                "vector_preview": emb.tolist()[:8],
-            }
-            for gid, emb in tracker_app.embeddings.items()
-        },
-        "slot_embeddings": {
-            str(sid): name
-            for sid, name in tracker_app.slot_faiss_id_to_name.items()
-        },
-        "linked_targets": {str(gid): name for gid, name in tracker_app._linked_targets.items()},
-        "pending_targets": tracker_app.pending_targets,
+        "index_ntotal": gallery.get_index_ntotal(),
+        "linked_targets": {str(gid): name for gid, name in linked.items()},
+        "pending_targets": gallery.get_pending_targets_snapshot(),
     })
+
 
 if __name__ == "__main__":
     _zc_camera = zeroconf_utils.advertise_service(
@@ -235,16 +244,6 @@ if __name__ == "__main__":
     logger.info("Zeroconf: advertising _camera-http._tcp (port 5150)")
 
     threading.Thread(target=_zmq_listener, daemon=True).start()
-
     threading.Thread(target=_track_worker, daemon=True).start()
 
     app.run(host="0.0.0.0", port=5150, threaded=True, debug=False)
-#Note
-#Các tính năng cần implement và fix:
-#OK: Thay đổi pipeline gán tên: chuyển thành kết hợp giữa instant và cách cũ: tên đến -> gán liền, nếu không có thì chờ một lát
-#OK: Thêm các embedding slot, mỗi name sẽ có 3 embedding, embedding mới sẽ được thêm vào slot trống mỗi khi người dùng quét mặt hoặc có sự thay đổi đặc trung lớn (mặc áo khoác,..)?
-#Implement dotenv
-#Auto chọn ip cho các flask app.
-#Mô hình nhận diện mặt bị ảnh hưởng bởi ánh sáng
-#Chỉnh lại để strict hơn trong nhận diện mặt.
-

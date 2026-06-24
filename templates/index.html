@@ -25,8 +25,8 @@
   }
   .stream-panel img {
     width: 100%;
-    height: auto;
-    max-height: 85vh;
+    height: 384px;
+    object-fit: contain;
     border-radius: 8px;
     border: 1px solid #30363d;
     display: block;
@@ -82,7 +82,12 @@
   <h1>Person Tracking Dashboard</h1>
   <div class="dashboard">
     <div class="stream-panel">
-      <img src="/video_feed" alt="Tracking Stream">
+      <div style="margin-bottom:12px;font-size:14px;color:#8b949e;">Camera 1</div>
+      <img src="/video_feed/cam1" alt="Camera 1">
+    </div>
+    <div class="stream-panel">
+      <div style="margin-bottom:12px;font-size:14px;color:#8b949e;">Camera 2</div>
+      <img src="/video_feed/cam2" alt="Camera 2">
     </div>
     <div class="status-panel">
       <div>

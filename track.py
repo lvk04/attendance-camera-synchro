@@ -1,17 +1,19 @@
-
-
 import cv2
 import zmq
 import threading
 import os
 import time
+import numpy as np
+from ultralytics import YOLO
 
-from tracker import PersonTracker
+from gallery import ReIDGallery
+from tracker import CameraTracker
 import zeroconf_utils
 
 
 _context = zmq.Context()
 _pull = _context.socket(zmq.PULL)
+
 
 def _resolve_zmq_endpoint():
     info = zeroconf_utils.discover_service("_gateway-zmq._tcp", timeout=1.0)
@@ -21,7 +23,7 @@ def _resolve_zmq_endpoint():
     return os.environ.get("ZMQ_ENDPOINT", "tcp://127.0.0.1:5557")
 
 
-def _zmq_listener(tracker):
+def _zmq_listener(gallery):
     current_endpoint = None
     while True:
         if current_endpoint is None:
@@ -37,12 +39,8 @@ def _zmq_listener(tracker):
         try:
             msg = _pull.recv_json()
             if msg["action"] == "track":
-                name = msg["name"]
-                if name not in tracker.pending_targets:
-                    tracker.pending_targets.append(name)
-                    print(f"[TRACK] Target added: {name} — queue size: {len(tracker.pending_targets)}")
-                else:
-                    print(f"[TRACK] Target skipped (already pending): {name}")
+                gallery.add_pending_target(msg["name"])
+                print(f"[TRACK] Target added: {msg['name']} — queue size: {len(gallery.get_pending_targets_snapshot())}")
         except zmq.ZMQError as e:
             print(f"[TRACK] ZMQ connection lost: {e} — reconnecting...")
             current_endpoint = None
@@ -52,37 +50,39 @@ def _zmq_listener(tracker):
 
 
 def main():
-    # 1. Initialize the tracker (This loads YOLO and OSNet once)
-    tracker_app = PersonTracker(
-        model_path="yolo11s.pt", 
-        reid_weights="osnet_x1_0_msmt17.pth"
-         # Or whichever model you downloaded
+    gallery = ReIDGallery(
+        reid_weights="osnet_x1_0_msmt17.pth",
     )
 
-    threading.Thread(target=_zmq_listener, args=(tracker_app,), daemon=True).start()
+    threading.Thread(target=_zmq_listener, args=(gallery,), daemon=True).start()
 
     rtsp_url = "rtsp://admin:L26DDDDF@10.40.90.225:554/cam/realmonitor?channel=1&subtype=1"
 
-    # 2. Start the tracking loop
-    # The class 'yields' the annotated frame and the list of detection data
-    for frame, detections in tracker_app.track(rtsp_url):
-        
+    roi = (400, 50, 560, 350)
+    door_poly = np.array([(430, 0), (530, 0), (510, 230), (430, 160)], dtype=np.int32)
+
+    yolo = YOLO("yolo11s.pt", task="detect")
+    cam = CameraTracker(
+        cam_id="cam1",
+        source_url=rtsp_url,
+        gallery=gallery,
+        yolo_model=yolo,
+        roi=roi,
+        door_poly=door_poly,
+    )
+
+    for frame, detections in cam.track_loop():
+
         # --- FUTURE HOMOGRAPHY STEP ---
         for person in detections:
             track_id = person.get("global_id", person["id"])
-            feet_coords = person["base_point"] # (x, y) - use this for mapping!
-            
-            # Example logic (for later):
-            # ground_pt = cv2.perspectiveTransform(np.array([[feet_coords]], dtype='float32'), H)
+            feet_coords = person["base_point"]
         # ------------------------------
 
-        # 3. Display Results
-        # Resize for performance/viewing
         small_frame = cv2.resize(frame, (480, 384))
-        
-        # Show multi-target tracking status in overlay
-        linked = tracker_app._linked_targets
-        pending = tracker_app.pending_targets
+
+        linked = gallery.get_linked_targets_snapshot()
+        pending = gallery.get_pending_targets_snapshot()
         if linked:
             names = list(linked.values())
             label = f"TRACKING: {', '.join(names)}"
@@ -98,11 +98,12 @@ def main():
         cv2.putText(small_frame, label, (20, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
 
         cv2.imshow("OSNet ReID Tracking", small_frame)
-        
+
         if cv2.waitKey(1) & 0xFF == ord("q"):
             break
 
     cv2.destroyAllWindows()
+
 
 if __name__ == "__main__":
     main()
